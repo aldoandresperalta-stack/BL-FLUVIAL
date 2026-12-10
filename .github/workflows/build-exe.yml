@@ -99,7 +99,7 @@ jobs:
           Set-Content -Path "electron-builder.json" -Value $builderJson -Encoding UTF8
 
       - name: Build web app
-        run: npx vite build
+        run: npx vite build --base=./
 
       - name: Package portable EXE with electron-builder
         env:
