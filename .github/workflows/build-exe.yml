@@ -24,25 +24,41 @@ jobs:
       - name: Install Electron and electron-builder
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
-      - name: Configure package.json for Electron
+      - name: Set main entry and create electron-builder.json
         shell: pwsh
         run: |
           $pkg = Get-Content -Raw -Path "package.json" | ConvertFrom-Json
           $pkg | Add-Member -NotePropertyName "main" -NotePropertyValue "electron/main.cjs" -Force
           if (-not $pkg.description) { $pkg | Add-Member -NotePropertyName "description" -NotePropertyValue "Generador BL Fluvial Unimarine" -Force }
           if (-not $pkg.author) { $pkg | Add-Member -NotePropertyName "author" -NotePropertyValue "Unimarine" -Force }
-          $buildConfig = @{
-            appId = "com.unimarine.blfluvial"
-            productName = "Generador BL Fluvial Unimarine"
-            directories = @{ output = "release" }
-            files = @("dist/**/*", "electron/**/*", "package.json")
-            win = @{
-              target = @(@{ target = "portable"; arch = @("x64") })
-              requestedExecutionLevel = "asInvoker"
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content -Path "package.json" -Encoding UTF8
+
+          $builderJson = @'
+          {
+            "appId": "com.unimarine.blfluvial",
+            "productName": "Generador BL Fluvial Unimarine",
+            "directories": {
+              "output": "release"
+            },
+            "files": [
+              "dist/**/*",
+              "electron/**/*",
+              "package.json"
+            ],
+            "win": {
+              "target": [
+                {
+                  "target": "portable",
+                  "arch": [
+                    "x64"
+                  ]
+                }
+              ],
+              "requestedExecutionLevel": "asInvoker"
             }
           }
-          $pkg | Add-Member -NotePropertyName "build" -NotePropertyValue $buildConfig -Force
-          $pkg | ConvertTo-Json -Depth 10 | Set-Content -Path "package.json" -Encoding UTF8
+          '@
+          Set-Content -Path "electron-builder.json" -Value $builderJson -Encoding UTF8
 
       - name: Build web app
         run: npx vite build
@@ -50,7 +66,7 @@ jobs:
       - name: Package portable EXE with electron-builder
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx electron-builder --win portable --x64
+        run: npx electron-builder --config electron-builder.json --win portable --x64
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
