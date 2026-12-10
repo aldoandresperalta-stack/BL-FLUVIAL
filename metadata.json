@@ -1,0 +1,8 @@
+{
+  "name": " Unimarine BL Fluvial",
+  "description": "Automatización de instrucciones de Conocimiento de Embarque Fluvial (formato Unimarine Paraguay S.A.) a partir de instrucciones marítimas en PDF o DOCX.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
