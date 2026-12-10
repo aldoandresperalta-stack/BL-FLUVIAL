@@ -24,11 +24,49 @@ jobs:
       - name: Install Electron and electron-builder
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
-      - name: Set main entry and create electron-builder.json
+      - name: Prepare main.cjs and electron-builder.json
         shell: pwsh
         run: |
+          if (Test-Path "electron/main.cjs") {
+            Copy-Item -Path "electron/main.cjs" -Destination "main.cjs" -Force
+          } elseif (-not (Test-Path "main.cjs")) {
+            $mainJs = @'
+          const { app, BrowserWindow } = require('electron');
+          const path = require('path');
+
+          function createWindow() {
+            const win = new BrowserWindow({
+              width: 1280,
+              height: 860,
+              webPreferences: {
+                nodeIntegration: false,
+                contextIsolation: true
+              }
+            });
+
+            const indexPath = app.isPackaged
+              ? path.join(app.getAppPath(), 'dist', 'index.html')
+              : path.join(__dirname, 'dist', 'index.html');
+
+            win.loadFile(indexPath);
+          }
+
+          app.whenReady().then(() => {
+            createWindow();
+            app.on('activate', () => {
+              if (BrowserWindow.getAllWindows().length === 0) createWindow();
+            });
+          });
+
+          app.on('window-all-closed', () => {
+            if (process.platform !== 'darwin') app.quit();
+          });
+          '@
+            Set-Content -Path "main.cjs" -Value $mainJs -Encoding UTF8
+          }
+
           $pkg = Get-Content -Raw -Path "package.json" | ConvertFrom-Json
-          $pkg | Add-Member -NotePropertyName "main" -NotePropertyValue "electron/main.cjs" -Force
+          $pkg | Add-Member -NotePropertyName "main" -NotePropertyValue "main.cjs" -Force
           if (-not $pkg.description) { $pkg | Add-Member -NotePropertyName "description" -NotePropertyValue "Generador BL Fluvial Unimarine" -Force }
           if (-not $pkg.author) { $pkg | Add-Member -NotePropertyName "author" -NotePropertyValue "Unimarine" -Force }
           $pkg | ConvertTo-Json -Depth 10 | Set-Content -Path "package.json" -Encoding UTF8
@@ -42,7 +80,7 @@ jobs:
             },
             "files": [
               "dist/**/*",
-              "electron/**/*",
+              "main.cjs",
               "package.json"
             ],
             "win": {
