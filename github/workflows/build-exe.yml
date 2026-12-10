@@ -1,0 +1,40 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Install Electron and electron-builder
+        run: npm install --no-save electron electron-builder
+
+      - name: Build web app
+        run: npx vite build
+
+      - name: Package portable EXE with electron-builder
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder --win portable --x64 --config.directories.output=release --config.win.requestedExecutionLevel=asInvoker --config.files="[\"dist/**/*\",\"electron/**/*\",\"package.json\"]"
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Generador-BL-Fluvial-EXE
+          path: release/*.exe
+          if-no-files-found: error
