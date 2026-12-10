@@ -30,7 +30,7 @@ jobs:
       - name: Package portable EXE with electron-builder
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx electron-builder --win portable --x64 --config.directories.output=release --config.win.requestedExecutionLevel=asInvoker --config.files="[\"dist/**/*\",\"electron/**/*\",\"package.json\"]"
+        run: npx electron-builder --win portable --x64 --config.main=electron/main.cjs --config.directories.output=release --config.win.requestedExecutionLevel=asInvoker --config.files="[\"dist/**/*\",\"electron/**/*\",\"package.json\"]"
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
