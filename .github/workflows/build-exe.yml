@@ -25,7 +25,24 @@ jobs:
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
       - name: Configure package.json for Electron
-        run: node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); pkg.main = 'electron/main.cjs'; pkg.description = pkg.description || 'Generador BL Fluvial Unimarine'; pkg.author = pkg.author || 'Unimarine'; pkg.build = { appId: 'com.unimarine.blfluvial', productName: 'Generador BL Fluvial Unimarine', directories: { output: 'release' }, files: ['dist/**/*', 'electron/**/*', 'package.json'], win: { target: [{ target: 'portable', arch: ['x64'] }], requestedExecutionLevel: 'asInvoker' } }; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));"
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw -Path "package.json" | ConvertFrom-Json
+          $pkg | Add-Member -NotePropertyName "main" -NotePropertyValue "electron/main.cjs" -Force
+          if (-not $pkg.description) { $pkg | Add-Member -NotePropertyName "description" -NotePropertyValue "Generador BL Fluvial Unimarine" -Force }
+          if (-not $pkg.author) { $pkg | Add-Member -NotePropertyName "author" -NotePropertyValue "Unimarine" -Force }
+          $buildConfig = @{
+            appId = "com.unimarine.blfluvial"
+            productName = "Generador BL Fluvial Unimarine"
+            directories = @{ output = "release" }
+            files = @("dist/**/*", "electron/**/*", "package.json")
+            win = @{
+              target = @(@{ target = "portable"; arch = @("x64") })
+              requestedExecutionLevel = "asInvoker"
+            }
+          }
+          $pkg | Add-Member -NotePropertyName "build" -NotePropertyValue $buildConfig -Force
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content -Path "package.json" -Encoding UTF8
 
       - name: Build web app
         run: npx vite build
