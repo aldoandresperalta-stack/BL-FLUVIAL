@@ -24,8 +24,8 @@ jobs:
       - name: Install Electron and electron-builder
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
-      - name: Set Electron main entry in package.json
-        run: node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); pkg.main = 'electron/main.cjs'; pkg.description = pkg.description || 'Generador BL Fluvial'; pkg.author = pkg.author || 'Unimarine'; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));"
+      - name: Configure package.json for Electron
+        run: node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); pkg.main = 'electron/main.cjs'; pkg.description = pkg.description || 'Generador BL Fluvial Unimarine'; pkg.author = pkg.author || 'Unimarine'; pkg.build = { appId: 'com.unimarine.blfluvial', productName: 'Generador BL Fluvial Unimarine', directories: { output: 'release' }, files: ['dist/**/*', 'electron/**/*', 'package.json'], win: { target: [{ target: 'portable', arch: ['x64'] }], requestedExecutionLevel: 'asInvoker' } }; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));"
 
       - name: Build web app
         run: npx vite build
@@ -33,7 +33,7 @@ jobs:
       - name: Package portable EXE with electron-builder
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx electron-builder --win portable --x64 --config.directories.output=release --config.win.requestedExecutionLevel=asInvoker --config.files="[\"dist/**/*\",\"electron/**/*\",\"package.json\"]"
+        run: npx electron-builder --win portable --x64
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
