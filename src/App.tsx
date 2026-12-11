@@ -39,20 +39,135 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+function decodeXmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function extractDocxTextAndTables(buffer: ArrayBuffer): string {
+  const parts: string[] = [];
+  try {
+    const zip = new PizZip(buffer.slice(0));
+    const docXml = zip.file('word/document.xml')?.asText() || '';
+    if (docXml) {
+      const rowMatches = docXml.match(/<w:tr\b[^>]*>[\s\S]*?<\/w:tr>/g) || [];
+      for (const row of rowMatches) {
+        const cellMatches = row.match(/<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g) || [];
+        const cells = cellMatches
+          .map((cell) => {
+            const textNodes = cell.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g) || [];
+            return textNodes
+              .map((t) =>
+                decodeXmlEntities(
+                  t.replace(/<w:t\b[^>]*>/, '').replace(/<\/w:t>/, '')
+                )
+              )
+              .join('')
+              .trim();
+          })
+          .filter(Boolean);
+        if (cells.length > 0) {
+          parts.push(cells.join(' | '));
+        }
+      }
+    }
+  } catch {
+    // Ignorar si no es XML estándar
+  }
+  return parts.join('\n');
+}
+
+function extractOdtOrSpreadsheetXmlText(buffer: ArrayBuffer): string {
+  try {
+    const zip = new PizZip(buffer.slice(0));
+    const fileNames = Object.keys(zip.files);
+    const xmlTargets = fileNames.filter(
+      (name) =>
+        name === 'content.xml' ||
+        name === 'xl/sharedStrings.xml' ||
+        /^xl\/worksheets\/sheet\d+\.xml$/i.test(name)
+    );
+    const chunks: string[] = [];
+    for (const target of xmlTargets) {
+      const xml = zip.file(target)?.asText() || '';
+      const texts = xml.match(/<(?:text:[a-z0-9-]+|t|v)\b[^>]*>([\s\S]*?)<\/(?:text:[a-z0-9-]+|t|v)>/gi) || [];
+      for (const node of texts) {
+        const cleaned = decodeXmlEntities(node.replace(/<[^>]+>/g, ' ')).trim();
+        if (cleaned && /[A-Za-z0-9]/.test(cleaned)) {
+          chunks.push(cleaned);
+        }
+      }
+    }
+    return chunks.join('\n');
+  } catch {
+    return '';
+  }
+}
+
+function cleanRtfOrHtmlText(raw: string): string {
+  if (/^\s*\{\\rtf/i.test(raw)) {
+    return raw
+      .replace(/\\par[d]?/gi, '\n')
+      .replace(/\\[a-z]+-?\d*\s?/gi, ' ')
+      .replace(/[{}]/g, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{2,}/g, '\n')
+      .trim();
+  }
+  return raw
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<\/(?:p|div|tr|li|h[1-6]|br)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
 function extractReadableTextFromPdfBuffer(buffer: ArrayBuffer): string {
   try {
     const bytes = new Uint8Array(buffer);
     const latin = new TextDecoder('latin1').decode(bytes);
-    const matches = latin.match(/\(([^()\\]{2,200})\)/g) || [];
-    const cleaned = matches
-      .map((m) =>
-        m
-          .slice(1, -1)
-          .replace(/[^\x20-\x7EÁÉÍÓÚÑáéíóúñ.,:/\-() ]/g, ' ')
-          .trim()
-      )
-      .filter((s) => s.length >= 2 && /[A-Za-z0-9]/.test(s));
-    return cleaned.join('\n');
+    const collected: string[] = [];
+
+    // 1. Cadenas literales entre paréntesis en PDF
+    const parenMatches = latin.match(/\(([^()\\]{2,240})\)/g) || [];
+    for (const m of parenMatches) {
+      const cleaned = m
+        .slice(1, -1)
+        .replace(/\\([nrtbf()\\])/g, (_, ch) => {
+          if (ch === 'n') return '\n';
+          if (ch === 'r') return '\r';
+          if (ch === 't') return '\t';
+          return ch;
+        })
+        .replace(/[^\x20-\x7EÁÉÍÓÚÑáéíóúñ.,:/\-() |]/g, ' ')
+        .trim();
+      if (cleaned.length >= 2 && /[A-Za-z0-9]/.test(cleaned)) {
+        collected.push(cleaned);
+      }
+    }
+
+    // 2. Bloques de texto BT ... ET si existen sin comprimir
+    const btMatches = latin.match(/BT[\s\S]*?ET/g) || [];
+    for (const block of btMatches) {
+      const innerParens = block.match(/\(([^()]{1,160})\)/g) || [];
+      if (innerParens.length > 0) {
+        const line = innerParens
+          .map((p) => p.slice(1, -1).replace(/[^\x20-\x7EÁÉÍÓÚÑáéíóúñ.,:/\-() ]/g, ''))
+          .join('')
+          .trim();
+        if (line.length >= 2 && /[A-Za-z0-9]/.test(line)) {
+          collected.push(line);
+        }
+      }
+    }
+
+    return Array.from(new Set(collected)).join('\n');
   } catch {
     return '';
   }
@@ -76,27 +191,29 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
   };
 
   const booking = findMatch([
-    /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?)\s*[:#\-]?\s*([A-Z0-9\-]{5,25})/i,
+    /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]\s*([A-Z0-9\-]{5,25})/i,
+    /\b([0-9]{9,15})\b/,
   ]);
 
-  const blMaritimo = findMatch([
-    /(?:MASTER\s*B\/?L|BL\s*MARITIMO|MBL|BILL\s*OF\s*LADING(?:\s*NO\.?)?)\s*[:#\-]?\s*([A-Z0-9\-]{6,25})/i,
-  ]);
+  const blMaritimo =
+    findMatch([
+      /(?:MASTER\s*B\/?L|BL\s*MARITIMO(?:\s*NR\.?)?|MBL|BILL\s*OF\s*LADING(?:\s*NO\.?)?)\s*[:#|\-]\s*([A-Z0-9\-]{6,25})/i,
+    ]) || booking;
 
   const buque = findMatch([
-    /(?:VESSEL|BUQUE(?:\s*MARITIMO)?|OCEAN\s*VESSEL|MOTHER\s*VESSEL)\s*[:\-]?\s*([A-Z0-9 .\-]{3,40})/i,
+    /(?:VESSEL|BUQUE(?:\s*MARITIMO)?|OCEAN\s*VESSEL|MOTHER\s*VESSEL)\s*[:#|\-]\s*([A-Z0-9 .\-]{3,40})/i,
   ]);
 
   const destino = findMatch([
-    /(?:FINAL\s*DESTINATION|DESTINO\s*FINAL|PORT\s*OF\s*DELIVERY|POD)\s*[:\-]?\s*([A-Z0-9 ,.\-]{3,50})/i,
+    /(?:FINAL\s*DESTINATION|DESTINO\s*FINAL|PORT\s*OF\s*DELIVERY|POD|DESTINATION)\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,50})/i,
   ]);
 
   const pesoBruto = findMatch([
-    /(?:GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\s*[:\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
+    /(?:GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\s*[:#|\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
   ]);
 
   const pesoTara = findMatch([
-    /(?:TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
+    /(?:TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
   ]);
 
   let shipper = '';
@@ -105,12 +222,12 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
   );
   if (shipperIdx !== -1) {
     const firstLineRest = lines[shipperIdx]
-      .replace(/^(?:SHIPPER|EXPORTADOR|EXPORTER)\s*[:\-]?\s*/i, '')
+      .replace(/^(?:SHIPPER|EXPORTADOR|EXPORTER)\s*[:#|\-]?\s*/i, '')
       .trim();
     const collected = firstLineRest ? [firstLineRest] : [];
-    for (let i = shipperIdx + 1; i < Math.min(lines.length, shipperIdx + 6); i++) {
+    for (let i = shipperIdx + 1; i < Math.min(lines.length, shipperIdx + 7); i++) {
       if (
-        /^(?:CONSIGNEE|CONSIGNATARIO|NOTIFY|NOTIFICATARIO|BOOKING|BKG|VESSEL|PORT|DESCRIP)/i.test(
+        /^(?:CONSIGNEE|CONSIGNATARIO|NOTIFY|NOTIFICATARIO|BOOKING|BKG|VESSEL|BUQUE|PORT|POD|DESTINO|DESCRIP|GROSS|TARE)\b/i.test(
           lines[i]
         )
       ) {
@@ -121,31 +238,48 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
     shipper = collected.join('\n');
   }
 
+  const descLines = lines.filter((l) =>
+    /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|BAGS|COMMODITY|MERCADERIA|DESCRIP)/i.test(
+      l
+    )
+  );
+  const descripcionMercaderia =
+    descLines.length > 0 ? descLines.slice(0, 12).join('\n') : text.slice(0, 2000);
+
   const containerRegex = /\b([A-Z]{4}\d{7})\b/g;
   const seenContainers = new Set<string>();
   const contenedores: BLInstructionData['contenedores'] = [];
   let cMatch: RegExpExecArray | null;
+
   while ((cMatch = containerRegex.exec(text)) !== null) {
     const code = cMatch[1];
     if (seenContainers.has(code)) continue;
     seenContainers.add(code);
 
     const contextWindow = text.slice(
-      Math.max(0, cMatch.index - 20),
-      Math.min(text.length, cMatch.index + 120)
+      Math.max(0, cMatch.index - 40),
+      Math.min(text.length, cMatch.index + 180)
     );
     const is20 = /\b20['" ]?(?:DV|DC|GP|SD|FR|OT|RF)?\b/i.test(contextWindow);
     const sealMatch = contextWindow.match(
-      /(?:SEAL|PRECINTO|SL)\s*[:#\-]?\s*([A-Z0-9\-]{4,18})/i
+      /(?:SEAL|PRECINTO|SL|EMC[A-Z0-9]*)\s*[:#|\-]?\s*([A-Z0-9\-]{5,20})/i
+    );
+    const bultosMatch = contextWindow.match(
+      /(\d+\s*(?:BIG\s*BAGS?|BAGS?|CAJAS?|BULTOS?|PACKAGES?|PKGS?))/i
+    );
+    const pesoContMatch = contextWindow.match(
+      /([0-9.,]+\s*(?:KGS?|KG|MT|TONS?))/i
     );
 
     contenedores.push({
       id: crypto.randomUUID(),
       numero: code,
       tipo: is20 ? "20' SD" : "40' HC",
-      precinto: sealMatch ? sealMatch[1] : '',
-      bultos: '',
-      pesoBruto: '',
+      precinto: sealMatch
+        ? sealMatch[1].replace(/^(?:SEAL|PRECINTO|SL)\s*[:#|\-]?\s*/i, '')
+        : '',
+      bultos: bultosMatch ? bultosMatch[1].toUpperCase() : '',
+      pesoBruto: pesoContMatch ? pesoContMatch[1] : pesoBruto,
       m3: is20 ? '33.1' : '76.2',
       m3Auto: true,
     });
@@ -155,7 +289,7 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
     shipper,
     booking,
     destinoFinal: destino,
-    descripcionMercaderia: text.slice(0, 3500),
+    descripcionMercaderia,
     pesoBrutoTotal: pesoBruto,
     pesoTaraTotal: pesoTara,
     blMaritimo,
@@ -275,50 +409,25 @@ export default function App() {
 
     setIsExtracting(true);
     try {
-      let uploadFileName = file.name;
-      let uploadMimeType = file.type;
-      let base64Data = '';
+      const buffer = await file.arrayBuffer();
       let extractedText = '';
 
-      if (isConvertibleImage || (isNativeImage && file.size > 6 * 1024 * 1024)) {
-        try {
-          const bitmap = await createImageBitmap(file);
-          const maxDim = 3200;
-          const scale = Math.min(
-            1,
-            maxDim / Math.max(bitmap.width, bitmap.height)
-          );
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-          canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.fillStyle = '#FFFFFF';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-            base64Data = dataUrl.split(',')[1] || '';
-            uploadMimeType = 'image/jpeg';
-            uploadFileName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
-          }
-          bitmap.close();
-        } catch {
-          // Continuar sin bloquear si no se pudo recomprimir
-        }
-      }
-
-      const buffer = await file.arrayBuffer();
-      if (!base64Data) {
-        base64Data = arrayBufferToBase64(buffer);
-      }
-
       if (isDocx) {
+        let rawText = '';
         try {
           const result = await mammoth.extractRawText({ arrayBuffer: buffer });
-          extractedText = (result.value || '').trim();
+          rawText = (result.value || '').trim();
         } catch {
-          // Continuar con fallback si falla mammoth
+          // Continuar con lectura XML
         }
+        const tableText = extractDocxTextAndTables(buffer);
+        extractedText = [rawText, tableText].filter(Boolean).join('\n');
+      } else if (
+        lowerName.endsWith('.odt') ||
+        lowerName.endsWith('.xlsx') ||
+        lowerName.endsWith('.xlsm')
+      ) {
+        extractedText = extractOdtOrSpreadsheetXmlText(buffer);
       } else if (
         lowerName.endsWith('.txt') ||
         lowerName.endsWith('.csv') ||
@@ -328,69 +437,42 @@ export default function App() {
         lowerName.endsWith('.rtf')
       ) {
         try {
-          extractedText = (await file.text()).trim();
+          const raw = await file.text();
+          extractedText = cleanRtfOrHtmlText(raw);
         } catch {
           // Ignorar
         }
       } else if (isPdf) {
         extractedText = extractReadableTextFromPdfBuffer(buffer);
+      } else if (isDoc || lowerName.endsWith('.xls')) {
+        const latin = new TextDecoder('latin1').decode(new Uint8Array(buffer));
+        extractedText = latin
+          .replace(/[^\x20-\x7EÁÉÍÓÚÑáéíóúñ.,:/\-() |]/g, ' ')
+          .replace(/[ \t]{2,}/g, '\n')
+          .trim();
       }
 
-      let payload: Partial<BLInstructionData> | null = null;
+      const localParsed = extractedText
+        ? parseBLDataLocally(extractedText)
+        : createEmptyBLData();
 
-      if (window.location.protocol !== 'file:') {
-        try {
-          const response = await fetch('/api/extract', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
-            body: JSON.stringify({
-              fileName: uploadFileName,
-              mimeType: uploadMimeType,
-              base64Data,
-              extractedText,
-            }),
-          });
-          const rawResponseText = await response.text();
-          if (response.ok && !/^\s*</.test(rawResponseText)) {
-            const parsed = JSON.parse(rawResponseText) as Partial<BLInstructionData> & {
-              error?: string;
-            };
-            if (!parsed.error) {
-              payload = parsed;
-            }
-          }
-        } catch {
-          // Si falla el servidor o no hay API key, usar lectura local sin bloquear
-        }
-      }
-
-      if (!payload) {
-        payload = extractedText
-          ? parseBLDataLocally(extractedText)
-          : createEmptyBLData();
-      }
-
-      const normalized = normalizeExtractedBLData(payload);
+      const normalized = normalizeExtractedBLData(localParsed);
       setBlData(normalized);
       setUploadedFileName(file.name);
 
       const count = normalized.contenedores.length;
       const autoCount = normalized.contenedores.filter((c) => c.m3Auto).length;
-      if (!extractedText && window.location.protocol === 'file:') {
+      if (!extractedText) {
         setExtractedSummary(
-          'Archivo cargado en modo local · Completá o verificá los campos abajo'
+          'Archivo cargado · Completá o verificá los campos en el formulario'
         );
       } else if (count === 0) {
         setExtractedSummary(
-          'Lectura local completada · Sin contenedores detectados'
+          'Extracción local offline completada · Verificá los campos en el formulario'
         );
       } else if (autoCount > 0) {
         setExtractedSummary(
-          `${count} ${count === 1 ? 'contenedor' : 'contenedores'} detectados · M3 asignado en ${autoCount}`
+          `${count} ${count === 1 ? 'contenedor' : 'contenedores'} · M3 asignado automáticamente en ${autoCount}`
         );
       } else {
         setExtractedSummary(
@@ -401,7 +483,7 @@ export default function App() {
       const message =
         err instanceof Error
           ? err.message
-          : 'Error inesperado al leer el archivo.';
+          : 'Error inesperado al procesar el archivo.';
       setExtractError(message);
     } finally {
       setIsExtracting(false);
