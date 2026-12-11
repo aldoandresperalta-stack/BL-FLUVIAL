@@ -59,19 +59,25 @@ function extractDocxTextAndTables(buffer: ArrayBuffer): string {
         const cellMatches = row.match(/<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g) || [];
         const cells = cellMatches
           .map((cell) => {
-            const textNodes = cell.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g) || [];
-            return textNodes
-              .map((t) =>
-                decodeXmlEntities(
-                  t.replace(/<w:t\b[^>]*>/, '').replace(/<\/w:t>/, '')
-                )
-              )
-              .join('')
-              .trim();
+            const paraMatches = cell.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g) || [];
+            const cellLines = paraMatches
+              .map((p) => {
+                const textNodes = p.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g) || [];
+                return textNodes
+                  .map((t) =>
+                    decodeXmlEntities(
+                      t.replace(/<w:t\b[^>]*>/, '').replace(/<\/w:t>/, '')
+                    )
+                  )
+                  .join('')
+                  .trim();
+              })
+              .filter(Boolean);
+            return cellLines.join('\n');
           })
           .filter(Boolean);
         if (cells.length > 0) {
-          parts.push(cells.join(' | '));
+          parts.push(cells.join('\n'));
         }
       }
     }
@@ -94,7 +100,10 @@ function extractOdtOrSpreadsheetXmlText(buffer: ArrayBuffer): string {
     const chunks: string[] = [];
     for (const target of xmlTargets) {
       const xml = zip.file(target)?.asText() || '';
-      const texts = xml.match(/<(?:text:[a-z0-9-]+|t|v)\b[^>]*>([\s\S]*?)<\/(?:text:[a-z0-9-]+|t|v)>/gi) || [];
+      const texts =
+        xml.match(
+          /<(?:text:[a-z0-9-]+|t|v)\b[^>]*>([\s\S]*?)<\/(?:text:[a-z0-9-]+|t|v)>/gi
+        ) || [];
       for (const node of texts) {
         const cleaned = decodeXmlEntities(node.replace(/<[^>]+>/g, ' ')).trim();
         if (cleaned && /[A-Za-z0-9]/.test(cleaned)) {
@@ -134,7 +143,6 @@ function extractReadableTextFromPdfBuffer(buffer: ArrayBuffer): string {
     const latin = new TextDecoder('latin1').decode(bytes);
     const collected: string[] = [];
 
-    // 1. Cadenas literales entre paréntesis en PDF
     const parenMatches = latin.match(/\(([^()\\]{2,240})\)/g) || [];
     for (const m of parenMatches) {
       const cleaned = m
@@ -152,13 +160,14 @@ function extractReadableTextFromPdfBuffer(buffer: ArrayBuffer): string {
       }
     }
 
-    // 2. Bloques de texto BT ... ET si existen sin comprimir
     const btMatches = latin.match(/BT[\s\S]*?ET/g) || [];
     for (const block of btMatches) {
       const innerParens = block.match(/\(([^()]{1,160})\)/g) || [];
       if (innerParens.length > 0) {
         const line = innerParens
-          .map((p) => p.slice(1, -1).replace(/[^\x20-\x7EÁÉÍÓÚÑáéíóúñ.,:/\-() ]/g, ''))
+          .map((p) =>
+            p.slice(1, -1).replace(/[^\x20-\x7EÁÉÍÓÚÑáéíóúñ.,:/\-() ]/g, '')
+          )
           .join('')
           .trim();
         if (line.length >= 2 && /[A-Za-z0-9]/.test(line)) {
@@ -173,12 +182,21 @@ function extractReadableTextFromPdfBuffer(buffer: ArrayBuffer): string {
   }
 }
 
-function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
-  const text = rawText.replace(/\r\n/g, '\n').trim();
-  const lines = text
+function parseBLDataLocally(
+  rawText: string,
+  fileName = ''
+): Partial<BLInstructionData> {
+  const cleanedRaw = rawText
+    .replace(/<td[^>]*\/?>/gi, '\n')
+    .replace(/\r\n/g, '\n')
+    .trim();
+
+  const lines = cleanedRaw
     .split('\n')
-    .map((l) => l.trim())
+    .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter(Boolean);
+
+  const text = lines.join('\n');
 
   const findMatch = (patterns: RegExp[]): string => {
     for (const pattern of patterns) {
@@ -190,10 +208,12 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
     return '';
   };
 
-  const booking = findMatch([
-    /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]\s*([A-Z0-9\-]{5,25})/i,
-    /\b([0-9]{9,15})\b/,
-  ]);
+  const filePrefixMatch = fileName.match(/^([A-Z0-9\-]{6,20})\b/i);
+  const booking =
+    findMatch([
+      /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]\s*([A-Z0-9\-]{5,25})/i,
+      /^([0-9]{8,16})$/m,
+    ]) || (filePrefixMatch ? filePrefixMatch[1] : '');
 
   const blMaritimo =
     findMatch([
@@ -205,29 +225,53 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
   ]);
 
   const destino = findMatch([
-    /(?:FINAL\s*DESTINATION|DESTINO\s*FINAL|PORT\s*OF\s*DELIVERY|POD|DESTINATION)\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,50})/i,
+    /DESTINO\s*FINAL\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40}?)(?=\s+(?:CONSIGNATARIO|CARGADOR|SHIPPER|CONDICION|FLETE)\b|$)/i,
+    /(?:FINAL\s*DESTINATION|PORT\s*OF\s*DELIVERY|POD|DESTINATION)\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40})/i,
   ]);
 
-  const pesoBruto = findMatch([
-    /(?:GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\s*[:#|\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
-  ]);
+  const grossMtMatch = text.match(
+    /(?:TOTAL\s*GROSS\s*WEIGHT|GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\s*[:#|\-]?\s*([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i
+  );
+  let pesoBruto = '';
+  if (grossMtMatch) {
+    const numStr = grossMtMatch[1].trim();
+    const unit = (grossMtMatch[2] || '').toUpperCase();
+    if (unit.startsWith('MT') || unit.startsWith('TON')) {
+      const numeric = Number(numStr.replace(/\./g, '').replace(',', '.'));
+      if (!Number.isNaN(numeric) && numeric > 0) {
+        const kgs = Math.round(numeric * 1000);
+        pesoBruto = `${kgs.toLocaleString('es-PY')},00 KGS`;
+      } else {
+        pesoBruto = `${numStr} ${unit}`;
+      }
+    } else {
+      pesoBruto = unit ? `${numStr} ${unit.startsWith('KG') ? 'KGS' : unit}` : numStr;
+    }
+  }
+  if (!pesoBruto) {
+    const kgsDirect = text.match(/\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*KGS?\b/i);
+    if (kgsDirect) {
+      pesoBruto = `${kgsDirect[1]} KGS`;
+    }
+  }
 
   const pesoTara = findMatch([
-    /(?:TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
+    /(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
   ]);
 
+  // Extraer bloque de CARGADOR / SHIPPER / EXPORTADOR
   let shipper = '';
   const shipperIdx = lines.findIndex((l) =>
-    /^(?:SHIPPER|EXPORTADOR|EXPORTER)\b/i.test(l)
+    /^(?:CARGADOR|SHIPPER|EXPORTADOR|EXPORTER)\b/i.test(l)
   );
   if (shipperIdx !== -1) {
     const firstLineRest = lines[shipperIdx]
-      .replace(/^(?:SHIPPER|EXPORTADOR|EXPORTER)\s*[:#|\-]?\s*/i, '')
+      .replace(/^(?:CARGADOR|SHIPPER|EXPORTADOR|EXPORTER)\s*[:#|\-]?\s*/i, '')
       .trim();
     const collected = firstLineRest ? [firstLineRest] : [];
-    for (let i = shipperIdx + 1; i < Math.min(lines.length, shipperIdx + 7); i++) {
+    for (let i = shipperIdx + 1; i < Math.min(lines.length, shipperIdx + 8); i++) {
       if (
-        /^(?:CONSIGNEE|CONSIGNATARIO|NOTIFY|NOTIFICATARIO|BOOKING|BKG|VESSEL|BUQUE|PORT|POD|DESTINO|DESCRIP|GROSS|TARE)\b/i.test(
+        /^(?:CONSIGNATARIO|CONSIGNEE|NOTIFICATARIO|NOTIFY|CONDICION|FLETE|GASTOS|LUGAR\s*DE\s*EMISION|CONTENEDORES)\b/i.test(
           lines[i]
         )
       ) {
@@ -238,14 +282,21 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
     shipper = collected.join('\n');
   }
 
-  const descLines = lines.filter((l) =>
-    /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|BAGS|COMMODITY|MERCADERIA|DESCRIP)/i.test(
+  // Extraer líneas descriptivas de la mercadería evitando encabezados de tabla
+  const descLines = lines.filter((l) => {
+    if (/^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR/i.test(l)) {
+      return false;
+    }
+    return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA)/i.test(
       l
-    )
-  );
+    );
+  });
   const descripcionMercaderia =
-    descLines.length > 0 ? descLines.slice(0, 12).join('\n') : text.slice(0, 2000);
+    descLines.length > 0
+      ? Array.from(new Set(descLines)).slice(0, 14).join('\n')
+      : text.slice(0, 2000);
 
+  // Detectar contenedores ISO (4 letras + 7 dígitos) y datos cercanos
   const containerRegex = /\b([A-Z]{4}\d{7})\b/g;
   const seenContainers = new Set<string>();
   const contenedores: BLInstructionData['contenedores'] = [];
@@ -257,29 +308,24 @@ function parseBLDataLocally(rawText: string): Partial<BLInstructionData> {
     seenContainers.add(code);
 
     const contextWindow = text.slice(
-      Math.max(0, cMatch.index - 40),
-      Math.min(text.length, cMatch.index + 180)
+      Math.max(0, cMatch.index - 20),
+      Math.min(text.length, cMatch.index + 220)
     );
-    const is20 = /\b20['" ]?(?:DV|DC|GP|SD|FR|OT|RF)?\b/i.test(contextWindow);
+    const is20 = /\b20['" ]?(?:FT|DV|DC|GP|SD|FR|OT|RF)?\b/i.test(contextWindow);
     const sealMatch = contextWindow.match(
-      /(?:SEAL|PRECINTO|SL|EMC[A-Z0-9]*)\s*[:#|\-]?\s*([A-Z0-9\-]{5,20})/i
+      /(?:SEAL|PRECINTO|SL)\s*[:#|\-]?\s*([A-Z0-9]{5,20})/i
     );
     const bultosMatch = contextWindow.match(
       /(\d+\s*(?:BIG\s*BAGS?|BAGS?|CAJAS?|BULTOS?|PACKAGES?|PKGS?))/i
-    );
-    const pesoContMatch = contextWindow.match(
-      /([0-9.,]+\s*(?:KGS?|KG|MT|TONS?))/i
     );
 
     contenedores.push({
       id: crypto.randomUUID(),
       numero: code,
       tipo: is20 ? "20' SD" : "40' HC",
-      precinto: sealMatch
-        ? sealMatch[1].replace(/^(?:SEAL|PRECINTO|SL)\s*[:#|\-]?\s*/i, '')
-        : '',
-      bultos: bultosMatch ? bultosMatch[1].toUpperCase() : '',
-      pesoBruto: pesoContMatch ? pesoContMatch[1] : pesoBruto,
+      precinto: sealMatch ? sealMatch[1].trim() : '',
+      bultos: bultosMatch ? bultosMatch[1].toUpperCase().trim() : '',
+      pesoBruto: pesoBruto,
       m3: is20 ? '33.1' : '76.2',
       m3Auto: true,
     });
@@ -452,10 +498,7 @@ export default function App() {
           .trim();
       }
 
-      const localParsed = extractedText
-        ? parseBLDataLocally(extractedText)
-        : createEmptyBLData();
-
+      const localParsed = parseBLDataLocally(extractedText || '', file.name);
       const normalized = normalizeExtractedBLData(localParsed);
       setBlData(normalized);
       setUploadedFileName(file.name);
