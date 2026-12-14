@@ -380,11 +380,9 @@ function parseBLDataLocally(
     }
   }
   if (!pesoBruto) {
-    const kgsDirect = normText.match(
-      /\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*KGS?\b/i
-    );
-    if (kgsDirect) {
-      pesoBruto = `${kgsDirect[1]} KGS`;
+    const anyMt = normText.match(/\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,3})?)\s*(MT|KGS?)\b/i);
+    if (anyMt) {
+      pesoBruto = formatWeightToKgs(anyMt[1], anyMt[2]);
     }
   }
 
@@ -427,7 +425,6 @@ function parseBLDataLocally(
     shipper = collected.join('\n');
   }
 
-  // Extraer descripción de la mercadería desde líneas de carga / pesos / HS code
   const descLines = lines.filter((l, idx) => {
     const nl = normLines[idx];
     if (
@@ -442,23 +439,10 @@ function parseBLDataLocally(
     );
   });
 
-  let descripcionMercaderia = '';
-  if (descLines.length > 0) {
-    descripcionMercaderia = Array.from(new Set(descLines)).slice(0, 16).join('\n');
-  } else {
-    const fallbackBody = lines.filter((l, idx) => {
-      const nl = normLines[idx];
-      return (
-        idx > 2 &&
-        !/^(?:LUGAR DE RECEPCION|PUERTO DE CARGA|PUERTO DE DESCARGA|DESTINO FINAL|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|LUGAR DE EMISION|CONTENEDORES-PRECINTO|CANTIDAD Y TIPO|MARCA Y\/O DESCRIPCION|PESO BRUTO POR CONTENEDOR|MERCADERIA PELIGROSA|TIPO DE IMO|SHOWN CTN|DECLARO BAJO JURAMENTO)/i.test(
-          nl
-        )
-      );
-    });
-    descripcionMercaderia = Array.from(new Set(fallbackBody))
-      .slice(0, 16)
-      .join('\n');
-  }
+  const descripcionMercaderia =
+    descLines.length > 0
+      ? Array.from(new Set(descLines)).slice(0, 16).join('\n')
+      : '';
 
   const globalLineSeal = extractLineSeal(normText);
 
@@ -676,6 +660,8 @@ export default function App() {
           .replace(/[ \t]{2,}/g, '\n')
           .trim();
       }
+
+      console.log('[BL-FLUVIAL] Extracted text:', extractedText);
 
       const localParsed = parseBLDataLocally(extractedText || '', file.name);
       const normalized = normalizeExtractedBLData(localParsed);
