@@ -311,15 +311,15 @@ function parseBLDataLocally(
     ) {
       return sameLine;
     }
-    if (idx + 1 < lines.length) {
-      const nextLine = lines[idx + 1].trim();
+    for (let i = idx + 1; i < Math.min(lines.length, idx + 4); i++) {
+      const candidate = lines[i].trim();
       if (
-        nextLine &&
-        !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE)\b/i.test(
-          nextLine
+        candidate &&
+        !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE|MERCADERIA PELIGROSA|TIPO DE IMO|SHOWN CTN)\b/i.test(
+          candidate
         )
       ) {
-        return nextLine;
+        return candidate;
       }
     }
     return '';
@@ -329,7 +329,7 @@ function parseBLDataLocally(
   const booking =
     findMatch([
       /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]\s*([A-Z0-9\-]{5,25})/i,
-      /^([0-9]{8,16})$/m,
+      /\b([0-9]{8,16})\b/,
     ]) || (filePrefixMatch ? filePrefixMatch[1] : '');
 
   const blMaritimo =
@@ -374,9 +374,22 @@ function parseBLDataLocally(
     }
   }
 
-  const pesoTara = findMatch([
-    /(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
-  ]);
+  let pesoTara = '';
+  const tareMatch = text.match(
+    /(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]?\s*([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i
+  );
+  if (tareMatch) {
+    pesoTara = formatWeightToKgs(tareMatch[1], tareMatch[2]);
+  }
+  if (!pesoTara) {
+    const nextTare = findNextLineValue(
+      /^(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\b/i
+    );
+    const parsedTare = nextTare.match(/([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i);
+    if (parsedTare) {
+      pesoTara = formatWeightToKgs(parsedTare[1], parsedTare[2]);
+    }
+  }
 
   let shipper = '';
   const shipperIdx = lines.findIndex((l) =>
@@ -400,22 +413,51 @@ function parseBLDataLocally(
     shipper = collected.join('\n');
   }
 
-  const descLines = lines.filter((l) => {
-    if (
-      /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO/i.test(
-        l
-      )
-    ) {
-      return false;
-    }
-    return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA)/i.test(
+  // Extraer descripción de la mercadería desde el bloque de carga/mercadería
+  const descStartIdx = lines.findIndex((l) =>
+    /^(?:27\s*BIG\s*BAGS|RECYCLING\s*MATERIAL|COMMODITY|DESCRIPCION\s*DE\s*LA\s*MERCADERIA)/i.test(
       l
-    );
-  });
-  const descripcionMercaderia =
-    descLines.length > 0
-      ? Array.from(new Set(descLines)).slice(0, 14).join('\n')
-      : text.slice(0, 2000);
+    ) || /\b\d+\s*BIG\s*BAGS?\b/i.test(l)
+  );
+
+  let descripcionMercaderia = '';
+  if (descStartIdx !== -1) {
+    const descSlice: string[] = [];
+    for (let i = descStartIdx; i < Math.min(lines.length, descStartIdx + 16); i++) {
+      const candidate = lines[i];
+      if (
+        /^(?:MERCADERIA PELIGROSA|TIPO DE IMO|SHOWN CTN|DECLARO BAJO JURAMENTO|LUGAR DE RECEPCION|PUERTO DE CARGA)\b/i.test(
+          candidate
+        )
+      ) {
+        break;
+      }
+      if (/^[0-9.,]+\s*KGS?$/i.test(candidate)) {
+        continue;
+      }
+      descSlice.push(candidate);
+    }
+    descripcionMercaderia = Array.from(new Set(descSlice)).join('\n');
+  }
+
+  if (!descripcionMercaderia) {
+    const descLines = lines.filter((l) => {
+      if (
+        /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO/i.test(
+          l
+        )
+      ) {
+        return false;
+      }
+      return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA)/i.test(
+        l
+      );
+    });
+    descripcionMercaderia =
+      descLines.length > 0
+        ? Array.from(new Set(descLines)).slice(0, 14).join('\n')
+        : text.slice(0, 2000);
+  }
 
   const globalLineSeal = extractLineSeal(text);
 
@@ -430,7 +472,7 @@ function parseBLDataLocally(
 
     const contextWindow = text.slice(
       Math.max(0, cMatch.index - 20),
-      Math.min(text.length, cMatch.index + 220)
+      Math.min(text.length, cMatch.index + 240)
     );
     if (!isLikelyContainerCode(code, contextWindow)) {
       continue;
