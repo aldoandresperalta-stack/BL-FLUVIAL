@@ -19,6 +19,76 @@ import {
 
 const CUSTOM_TEMPLATE_STORAGE_KEY = 'unimarine_custom_template_v1';
 
+const KNOWN_CONTAINER_PREFIXES = new Set([
+  'EMCU',
+  'TEMU',
+  'MSCU',
+  'TCLU',
+  'CMAU',
+  'CGMU',
+  'HLCU',
+  'HLXU',
+  'OOLU',
+  'ONEU',
+  'YMLU',
+  'COSU',
+  'CSQU',
+  'TRLU',
+  'TRHU',
+  'CAIU',
+  'SEGU',
+  'FSCU',
+  'BEAU',
+  'GCXU',
+  'GESU',
+  'KKFU',
+  'TLLU',
+  'TCNU',
+  'MAEU',
+  'MRKU',
+  'MSKU',
+  'DRYU',
+  'SZLU',
+  'EGHU',
+  'EITU',
+  'BMOU',
+  'CRSU',
+  'FCIU',
+  'GLDU',
+  'MEDU',
+  'NYKU',
+  'PCIU',
+  'SEKU',
+  'TTNU',
+  'UETU',
+  'WFHU',
+  'WHSU',
+  'ZCSU',
+]);
+
+function isLikelyContainerCode(code: string, contextWindow: string): boolean {
+  const upper = code.toUpperCase();
+  if (/^DNIT/i.test(upper)) return false;
+  if (KNOWN_CONTAINER_PREFIXES.has(upper.slice(0, 4))) return true;
+  return /\b(?:20|40)['" ]?(?:FT|HC|HQ|SD|DV|DC|GP|RF|RH|OT|FR)\b/i.test(
+    contextWindow
+  );
+}
+
+function extractLineSeal(contextWindow: string): string {
+  const emcMatch = contextWindow.match(/\b(EMC[A-Z0-9]{4,16})\b/i);
+  if (emcMatch && emcMatch[1]) {
+    return emcMatch[1].toUpperCase().trim();
+  }
+  const sealMatch = contextWindow.match(
+    /(?:SEAL|PRECINTO(?:\s*ARMADOR)?)\s*[:#|\-/]?\s*([A-Z0-9]{5,20})/i
+  );
+  if (sealMatch && sealMatch[1] && !/^DNIT/i.test(sealMatch[1])) {
+    return sealMatch[1].toUpperCase().trim();
+  }
+  return '';
+}
+
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -182,6 +252,24 @@ function extractReadableTextFromPdfBuffer(buffer: ArrayBuffer): string {
   }
 }
 
+function formatWeightToKgs(rawNum: string, unit?: string): string {
+  const numStr = rawNum.trim();
+  const u = (unit || '').toUpperCase();
+  if (u.startsWith('MT') || u.startsWith('TON')) {
+    const normalizedNum = Number(
+      numStr.includes(',') && numStr.includes('.')
+        ? numStr.replace(/\./g, '').replace(',', '.')
+        : numStr.replace(',', '.')
+    );
+    if (!Number.isNaN(normalizedNum) && normalizedNum > 0) {
+      const kgs = Math.round(normalizedNum * 1000);
+      return `${kgs.toLocaleString('es-PY')},00 KGS`;
+    }
+  }
+  if (!numStr) return '';
+  return /KGS?$/i.test(numStr) ? numStr.toUpperCase() : `${numStr} KGS`;
+}
+
 function parseBLDataLocally(
   rawText: string,
   fileName = ''
@@ -208,6 +296,35 @@ function parseBLDataLocally(
     return '';
   };
 
+  const findNextLineValue = (labelRegex: RegExp): string => {
+    const idx = lines.findIndex((l) => labelRegex.test(l));
+    if (idx === -1) return '';
+    const sameLine = lines[idx]
+      .replace(labelRegex, '')
+      .replace(/^[:#|\-\s]+/, '')
+      .trim();
+    if (
+      sameLine &&
+      !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE)\b/i.test(
+        sameLine
+      )
+    ) {
+      return sameLine;
+    }
+    if (idx + 1 < lines.length) {
+      const nextLine = lines[idx + 1].trim();
+      if (
+        nextLine &&
+        !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE)\b/i.test(
+          nextLine
+        )
+      ) {
+        return nextLine;
+      }
+    }
+    return '';
+  };
+
   const filePrefixMatch = fileName.match(/^([A-Z0-9\-]{6,20})\b/i);
   const booking =
     findMatch([
@@ -224,42 +341,43 @@ function parseBLDataLocally(
     /(?:VESSEL|BUQUE(?:\s*MARITIMO)?|OCEAN\s*VESSEL|MOTHER\s*VESSEL)\s*[:#|\-]\s*([A-Z0-9 .\-]{3,40})/i,
   ]);
 
-  const destino = findMatch([
+  let destino = findMatch([
     /DESTINO\s*FINAL\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40}?)(?=\s+(?:CONSIGNATARIO|CARGADOR|SHIPPER|CONDICION|FLETE)\b|$)/i,
     /(?:FINAL\s*DESTINATION|PORT\s*OF\s*DELIVERY|POD|DESTINATION)\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40})/i,
   ]);
+  if (!destino) {
+    destino = findNextLineValue(/^DESTINO\s*FINAL\b/i);
+  }
 
+  let pesoBruto = '';
   const grossMtMatch = text.match(
     /(?:TOTAL\s*GROSS\s*WEIGHT|GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\s*[:#|\-]?\s*([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i
   );
-  let pesoBruto = '';
   if (grossMtMatch) {
-    const numStr = grossMtMatch[1].trim();
-    const unit = (grossMtMatch[2] || '').toUpperCase();
-    if (unit.startsWith('MT') || unit.startsWith('TON')) {
-      const numeric = Number(numStr.replace(/\./g, '').replace(',', '.'));
-      if (!Number.isNaN(numeric) && numeric > 0) {
-        const kgs = Math.round(numeric * 1000);
-        pesoBruto = `${kgs.toLocaleString('es-PY')},00 KGS`;
-      } else {
-        pesoBruto = `${numStr} ${unit}`;
-      }
-    } else {
-      pesoBruto = unit ? `${numStr} ${unit.startsWith('KG') ? 'KGS' : unit}` : numStr;
+    pesoBruto = formatWeightToKgs(grossMtMatch[1], grossMtMatch[2]);
+  }
+  if (!pesoBruto) {
+    const nextGross = findNextLineValue(
+      /^(?:TOTAL\s*GROSS\s*WEIGHT|GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\b/i
+    );
+    const parsedNext = nextGross.match(/([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i);
+    if (parsedNext) {
+      pesoBruto = formatWeightToKgs(parsedNext[1], parsedNext[2]);
     }
   }
   if (!pesoBruto) {
-    const kgsDirect = text.match(/\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*KGS?\b/i);
+    const kgsDirect = text.match(
+      /\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*KGS?\b/i
+    );
     if (kgsDirect) {
       pesoBruto = `${kgsDirect[1]} KGS`;
     }
   }
 
   const pesoTara = findMatch([
-    /(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
+    /(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]?\s*([0-9.,]+\s*(?:KGS?|KG|MT|TONS?)?)/i,
   ]);
 
-  // Extraer bloque de CARGADOR / SHIPPER / EXPORTADOR
   let shipper = '';
   const shipperIdx = lines.findIndex((l) =>
     /^(?:CARGADOR|SHIPPER|EXPORTADOR|EXPORTER)\b/i.test(l)
@@ -282,9 +400,12 @@ function parseBLDataLocally(
     shipper = collected.join('\n');
   }
 
-  // Extraer líneas descriptivas de la mercadería evitando encabezados de tabla
   const descLines = lines.filter((l) => {
-    if (/^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR/i.test(l)) {
+    if (
+      /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO/i.test(
+        l
+      )
+    ) {
       return false;
     }
     return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA)/i.test(
@@ -296,25 +417,28 @@ function parseBLDataLocally(
       ? Array.from(new Set(descLines)).slice(0, 14).join('\n')
       : text.slice(0, 2000);
 
-  // Detectar contenedores ISO (4 letras + 7 dígitos) y datos cercanos
+  const globalLineSeal = extractLineSeal(text);
+
   const containerRegex = /\b([A-Z]{4}\d{7})\b/g;
   const seenContainers = new Set<string>();
   const contenedores: BLInstructionData['contenedores'] = [];
   let cMatch: RegExpExecArray | null;
 
   while ((cMatch = containerRegex.exec(text)) !== null) {
-    const code = cMatch[1];
+    const code = cMatch[1].toUpperCase();
     if (seenContainers.has(code)) continue;
-    seenContainers.add(code);
 
     const contextWindow = text.slice(
       Math.max(0, cMatch.index - 20),
       Math.min(text.length, cMatch.index + 220)
     );
+    if (!isLikelyContainerCode(code, contextWindow)) {
+      continue;
+    }
+
+    seenContainers.add(code);
     const is20 = /\b20['" ]?(?:FT|DV|DC|GP|SD|FR|OT|RF)?\b/i.test(contextWindow);
-    const sealMatch = contextWindow.match(
-      /(?:SEAL|PRECINTO|SL)\s*[:#|\-]?\s*([A-Z0-9]{5,20})/i
-    );
+    const precinto = extractLineSeal(contextWindow) || globalLineSeal;
     const bultosMatch = contextWindow.match(
       /(\d+\s*(?:BIG\s*BAGS?|BAGS?|CAJAS?|BULTOS?|PACKAGES?|PKGS?))/i
     );
@@ -323,7 +447,7 @@ function parseBLDataLocally(
       id: crypto.randomUUID(),
       numero: code,
       tipo: is20 ? "20' SD" : "40' HC",
-      precinto: sealMatch ? sealMatch[1].trim() : '',
+      precinto,
       bultos: bultosMatch ? bultosMatch[1].toUpperCase().trim() : '',
       pesoBruto: pesoBruto,
       m3: is20 ? '33.1' : '76.2',
