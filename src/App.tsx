@@ -66,6 +66,10 @@ const KNOWN_CONTAINER_PREFIXES = new Set([
   'ZCSU',
 ]);
 
+function normalizeAccents(str: string): string {
+  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
 function isLikelyContainerCode(code: string, contextWindow: string): boolean {
   const upper = code.toUpperCase();
   if (/^DNIT/i.test(upper)) return false;
@@ -115,7 +119,19 @@ function decodeXmlEntities(input: string): string {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+
+function htmlToLines(html: string): string[] {
+  const withBreaks = html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|tr|td|th|li|h[1-6]|table)>/gi, '\n');
+  const plain = decodeXmlEntities(withBreaks.replace(/<[^>]+>/g, ' '));
+  return plain
+    .split('\n')
+    .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean);
 }
 
 function extractDocxTextAndTables(buffer: ArrayBuffer): string {
@@ -124,31 +140,31 @@ function extractDocxTextAndTables(buffer: ArrayBuffer): string {
     const zip = new PizZip(buffer.slice(0));
     const docXml = zip.file('word/document.xml')?.asText() || '';
     if (docXml) {
-      const rowMatches = docXml.match(/<w:tr\b[^>]*>[\s\S]*?<\/w:tr>/g) || [];
-      for (const row of rowMatches) {
-        const cellMatches = row.match(/<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g) || [];
-        const cells = cellMatches
-          .map((cell) => {
-            const paraMatches = cell.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g) || [];
-            const cellLines = paraMatches
-              .map((p) => {
-                const textNodes = p.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g) || [];
-                return textNodes
-                  .map((t) =>
-                    decodeXmlEntities(
-                      t.replace(/<w:t\b[^>]*>/, '').replace(/<\/w:t>/, '')
-                    )
-                  )
-                  .join('')
-                  .trim();
-              })
-              .filter(Boolean);
-            return cellLines.join('\n');
-          })
-          .filter(Boolean);
-        if (cells.length > 0) {
-          parts.push(cells.join('\n'));
-        }
+      const textNodes = docXml.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g) || [];
+      const paraMatches = docXml.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g) || [];
+      for (const p of paraMatches) {
+        const nodes = p.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g) || [];
+        const line = nodes
+          .map((t) =>
+            decodeXmlEntities(
+              t.replace(/<w:t\b[^>]*>/, '').replace(/<\/w:t>/, '')
+            )
+          )
+          .join('')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (line) parts.push(line);
+      }
+      if (parts.length === 0 && textNodes.length > 0) {
+        parts.push(
+          textNodes
+            .map((t) =>
+              decodeXmlEntities(
+                t.replace(/<w:t\b[^>]*>/, '').replace(/<\/w:t>/, '')
+              )
+            )
+            .join(' ')
+        );
       }
     }
   } catch {
@@ -197,14 +213,7 @@ function cleanRtfOrHtmlText(raw: string): string {
       .replace(/\n{2,}/g, '\n')
       .trim();
   }
-  return raw
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<\/(?:p|div|tr|li|h[1-6]|br)>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{2,}/g, '\n')
-    .trim();
+  return htmlToLines(raw).join('\n');
 }
 
 function extractReadableTextFromPdfBuffer(buffer: ArrayBuffer): string {
@@ -285,10 +294,12 @@ function parseBLDataLocally(
     .filter(Boolean);
 
   const text = lines.join('\n');
+  const normText = normalizeAccents(text);
+  const normLines = lines.map((l) => normalizeAccents(l));
 
   const findMatch = (patterns: RegExp[]): string => {
     for (const pattern of patterns) {
-      const match = text.match(pattern);
+      const match = normText.match(pattern);
       if (match && match[1]) {
         return match[1].trim();
       }
@@ -297,7 +308,7 @@ function parseBLDataLocally(
   };
 
   const findNextLineValue = (labelRegex: RegExp): string => {
-    const idx = lines.findIndex((l) => labelRegex.test(l));
+    const idx = normLines.findIndex((l) => labelRegex.test(l));
     if (idx === -1) return '';
     const sameLine = lines[idx]
       .replace(labelRegex, '')
@@ -306,17 +317,18 @@ function parseBLDataLocally(
     if (
       sameLine &&
       !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE)\b/i.test(
-        sameLine
+        normalizeAccents(sameLine)
       )
     ) {
       return sameLine;
     }
-    for (let i = idx + 1; i < Math.min(lines.length, idx + 4); i++) {
+    for (let i = idx + 1; i < Math.min(lines.length, idx + 5); i++) {
       const candidate = lines[i].trim();
+      const normCandidate = normalizeAccents(candidate);
       if (
         candidate &&
         !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE|MERCADERIA PELIGROSA|TIPO DE IMO|SHOWN CTN)\b/i.test(
-          candidate
+          normCandidate
         )
       ) {
         return candidate;
@@ -328,13 +340,13 @@ function parseBLDataLocally(
   const filePrefixMatch = fileName.match(/^([A-Z0-9\-]{6,20})\b/i);
   const booking =
     findMatch([
-      /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]\s*([A-Z0-9\-]{5,25})/i,
+      /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]?\s*([A-Z0-9\-]{5,25})/i,
       /\b([0-9]{8,16})\b/,
     ]) || (filePrefixMatch ? filePrefixMatch[1] : '');
 
   const blMaritimo =
     findMatch([
-      /(?:MASTER\s*B\/?L|BL\s*MARITIMO(?:\s*NR\.?)?|MBL|BILL\s*OF\s*LADING(?:\s*NO\.?)?)\s*[:#|\-]\s*([A-Z0-9\-]{6,25})/i,
+      /(?:MASTER\s*B\/?L|BL\s*MARITIMO(?:\s*NR\.?)?|MBL|BILL\s*OF\s*LADING(?:\s*NO\.?)?)\s*[:#|\-]?\s*([A-Z0-9\-]{6,25})/i,
     ]) || booking;
 
   const buque = findMatch([
@@ -342,7 +354,7 @@ function parseBLDataLocally(
   ]);
 
   let destino = findMatch([
-    /DESTINO\s*FINAL\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40}?)(?=\s+(?:CONSIGNATARIO|CARGADOR|SHIPPER|CONDICION|FLETE)\b|$)/i,
+    /DESTINO\s*FINAL\s*[:#|\-]?\s*([A-Z0-9 ,.\-]{2,40}?)(?=\s+(?:CONSIGNATARIO|CARGADOR|SHIPPER|CONDICION|FLETE)\b|$)/i,
     /(?:FINAL\s*DESTINATION|PORT\s*OF\s*DELIVERY|POD|DESTINATION)\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40})/i,
   ]);
   if (!destino) {
@@ -350,7 +362,7 @@ function parseBLDataLocally(
   }
 
   let pesoBruto = '';
-  const grossMtMatch = text.match(
+  const grossMtMatch = normText.match(
     /(?:TOTAL\s*GROSS\s*WEIGHT|GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\s*[:#|\-]?\s*([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i
   );
   if (grossMtMatch) {
@@ -366,7 +378,7 @@ function parseBLDataLocally(
     }
   }
   if (!pesoBruto) {
-    const kgsDirect = text.match(
+    const kgsDirect = normText.match(
       /\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*KGS?\b/i
     );
     if (kgsDirect) {
@@ -375,7 +387,7 @@ function parseBLDataLocally(
   }
 
   let pesoTara = '';
-  const tareMatch = text.match(
+  const tareMatch = normText.match(
     /(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]?\s*([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i
   );
   if (tareMatch) {
@@ -392,7 +404,7 @@ function parseBLDataLocally(
   }
 
   let shipper = '';
-  const shipperIdx = lines.findIndex((l) =>
+  const shipperIdx = normLines.findIndex((l) =>
     /^(?:CARGADOR|SHIPPER|EXPORTADOR|EXPORTER)\b/i.test(l)
   );
   if (shipperIdx !== -1) {
@@ -403,7 +415,7 @@ function parseBLDataLocally(
     for (let i = shipperIdx + 1; i < Math.min(lines.length, shipperIdx + 8); i++) {
       if (
         /^(?:CONSIGNATARIO|CONSIGNEE|NOTIFICATARIO|NOTIFY|CONDICION|FLETE|GASTOS|LUGAR\s*DE\s*EMISION|CONTENEDORES)\b/i.test(
-          lines[i]
+          normLines[i]
         )
       ) {
         break;
@@ -413,26 +425,29 @@ function parseBLDataLocally(
     shipper = collected.join('\n');
   }
 
-  // Extraer descripción de la mercadería desde el bloque de carga/mercadería
-  const descStartIdx = lines.findIndex((l) =>
-    /^(?:27\s*BIG\s*BAGS|RECYCLING\s*MATERIAL|COMMODITY|DESCRIPCION\s*DE\s*LA\s*MERCADERIA)/i.test(
-      l
-    ) || /\b\d+\s*BIG\s*BAGS?\b/i.test(l)
+  // Extraer descripción de la mercadería desde líneas descriptivas o de carga
+  const descStartIdx = normLines.findIndex(
+    (l) =>
+      /\b\d+\s*BIG\s*BAGS?\b/i.test(l) ||
+      /^(?:RECYCLING|COMMODITY|DESCRIPCION\s*DE\s*LA\s*MERCADERIA|NET\s*WEIGHT|GROSS\s*WEIGHT|HS\s*CODE)/i.test(
+        l
+      )
   );
 
   let descripcionMercaderia = '';
   if (descStartIdx !== -1) {
     const descSlice: string[] = [];
-    for (let i = descStartIdx; i < Math.min(lines.length, descStartIdx + 16); i++) {
+    for (let i = descStartIdx; i < Math.min(lines.length, descStartIdx + 18); i++) {
       const candidate = lines[i];
+      const normCandidate = normalizeAccents(candidate);
       if (
         /^(?:MERCADERIA PELIGROSA|TIPO DE IMO|SHOWN CTN|DECLARO BAJO JURAMENTO|LUGAR DE RECEPCION|PUERTO DE CARGA)\b/i.test(
-          candidate
+          normCandidate
         )
       ) {
         break;
       }
-      if (/^[0-9.,]+\s*KGS?$/i.test(candidate)) {
+      if (/^[0-9.,]+\s*KGS?$/i.test(normCandidate)) {
         continue;
       }
       descSlice.push(candidate);
@@ -441,38 +456,38 @@ function parseBLDataLocally(
   }
 
   if (!descripcionMercaderia) {
-    const descLines = lines.filter((l) => {
+    const descLines = lines.filter((l, idx) => {
+      const nl = normLines[idx];
       if (
         /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO/i.test(
-          l
+          nl
         )
       ) {
         return false;
       }
       return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA)/i.test(
-        l
+        nl
       );
     });
-    descripcionMercaderia =
-      descLines.length > 0
-        ? Array.from(new Set(descLines)).slice(0, 14).join('\n')
-        : text.slice(0, 2000);
+    if (descLines.length > 0) {
+      descripcionMercaderia = Array.from(new Set(descLines)).slice(0, 14).join('\n');
+    }
   }
 
-  const globalLineSeal = extractLineSeal(text);
+  const globalLineSeal = extractLineSeal(normText);
 
   const containerRegex = /\b([A-Z]{4}\d{7})\b/g;
   const seenContainers = new Set<string>();
   const contenedores: BLInstructionData['contenedores'] = [];
   let cMatch: RegExpExecArray | null;
 
-  while ((cMatch = containerRegex.exec(text)) !== null) {
+  while ((cMatch = containerRegex.exec(normText)) !== null) {
     const code = cMatch[1].toUpperCase();
     if (seenContainers.has(code)) continue;
 
-    const contextWindow = text.slice(
+    const contextWindow = normText.slice(
       Math.max(0, cMatch.index - 20),
-      Math.min(text.length, cMatch.index + 240)
+      Math.min(normText.length, cMatch.index + 240)
     );
     if (!isLikelyContainerCode(code, contextWindow)) {
       continue;
@@ -625,15 +640,27 @@ export default function App() {
       let extractedText = '';
 
       if (isDocx) {
+        let htmlLines: string[] = [];
         let rawText = '';
+        try {
+          const htmlRes = await mammoth.convertToHtml({ arrayBuffer: buffer });
+          htmlLines = htmlToLines(htmlRes.value || '');
+        } catch {
+          // Continuar con extractRawText
+        }
         try {
           const result = await mammoth.extractRawText({ arrayBuffer: buffer });
           rawText = (result.value || '').trim();
         } catch {
           // Continuar con lectura XML
         }
-        const tableText = extractDocxTextAndTables(buffer);
-        extractedText = [rawText, tableText].filter(Boolean).join('\n');
+        const xmlText = extractDocxTextAndTables(buffer);
+        extractedText = Array.from(
+          new Set([...htmlLines, ...rawText.split('\n'), ...xmlText.split('\n')])
+        )
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join('\n');
       } else if (
         lowerName.endsWith('.odt') ||
         lowerName.endsWith('.xlsx') ||
