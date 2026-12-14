@@ -5,8 +5,9 @@ import { TopBar } from './components/TopBar';
 import { UploadAndTemplatePanel } from './components/UploadAndTemplatePanel';
 import { BLEditorForm } from './components/BLEditorForm';
 import { BLDocumentPreview } from './components/BLDocumentPreview';
-import type { BLInstructionData } from './types/bl';
+import type { BLInstructionData, ContainerItem } from './types/bl';
 import {
+  createContainerId,
   createEmptyBLData,
   normalizeExtractedBLData,
 } from './utils/blRules';
@@ -310,28 +311,28 @@ function parseBLDataLocally(
   };
 
   const filePrefixMatch = fileName.match(/^([A-Z0-9\-]{6,20})\b/i);
-  const booking =
+  const booking_number =
     findMatch([
       /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]?\s*([A-Z0-9\-]{5,25})/i,
       /^([0-9]{8,16})$/m,
       /\b([0-9]{9,16})\b/,
     ]) || (filePrefixMatch ? filePrefixMatch[1] : '');
 
-  const blMaritimo =
+  const bl_maritimo_nr =
     findMatch([
       /(?:MASTER\s*B\/?L|BL\s*MARITIMO(?:\s*NR\.?)?|MBL|BILL\s*OF\s*LADING(?:\s*NO\.?)?)\s*[:#|\-]\s*([A-Z0-9\-]{6,25})/i,
-    ]) || booking;
+    ]) || booking_number;
 
-  const buque = findMatch([
+  const buque_maritimo = findMatch([
     /(?:VESSEL|BUQUE(?:\s*MARITIMO)?|OCEAN\s*VESSEL|MOTHER\s*VESSEL)\s*[:#|\-]\s*([A-Z0-9 .\-]{3,40})/i,
   ]);
 
-  const destino = findMatch([
+  const destino_final = findMatch([
     /DESTINO\s*FINAL\s*[:#|\-]?\s*([A-Z0-9 ,.\-]{2,40}?)(?=\s+(?:CONSIGNATARIO|CARGADOR|SHIPPER|CONDICION|FLETE|PUERTO)\b|$)/i,
     /(?:FINAL\s*DESTINATION|PORT\s*OF\s*DELIVERY|POD|DESTINATION)\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40})/i,
   ]);
 
-  let pesoBruto = '';
+  let peso_bruto_total = '';
   const kgsLineMatch = normText.match(
     /\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,3})?)\s*KGS?\b/i
   );
@@ -340,17 +341,17 @@ function parseBLDataLocally(
   );
 
   if (kgsLineMatch) {
-    pesoBruto = `${kgsLineMatch[1]} KGS`;
+    peso_bruto_total = `${kgsLineMatch[1]} KGS`;
   } else if (grossMtMatch) {
-    pesoBruto = formatWeightToKgs(grossMtMatch[1], grossMtMatch[2]);
+    peso_bruto_total = formatWeightToKgs(grossMtMatch[1], grossMtMatch[2]);
   }
 
-  let pesoTara = '';
+  let peso_tara_total = '';
   const tareMatch = normText.match(
     /(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\s*[:#|\-]?\s*([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i
   );
   if (tareMatch) {
-    pesoTara = formatWeightToKgs(tareMatch[1], tareMatch[2]);
+    peso_tara_total = formatWeightToKgs(tareMatch[1], tareMatch[2]);
   }
 
   let shipper = '';
@@ -392,14 +393,14 @@ function parseBLDataLocally(
     );
   });
 
-  const descripcionMercaderia =
+  const descripcion_mercaderia =
     descLines.length > 0 ? Array.from(new Set(descLines)).join('\n') : '';
 
   const globalLineSeal = extractLineSeal(normText);
 
   const containerRegex = /\b([A-Z]{4}\d{7})\b/g;
   const seenContainers = new Set<string>();
-  const contenedores: BLInstructionData['contenedores'] = [];
+  const contenedores: ContainerItem[] = [];
   let cMatch: RegExpExecArray | null;
 
   while ((cMatch = containerRegex.exec(normText)) !== null) {
@@ -422,12 +423,12 @@ function parseBLDataLocally(
     );
 
     contenedores.push({
-      id: crypto.randomUUID(),
+      id: createContainerId(),
       numero: code,
       tipo: is20 ? "20' SD" : "40' HC",
       precinto,
       bultos: bultosMatch ? bultosMatch[1].toUpperCase().trim() : '',
-      pesoBruto,
+      peso_bruto: peso_bruto_total,
       m3: is20 ? '33.1' : '76.2',
       m3Auto: true,
     });
@@ -435,13 +436,13 @@ function parseBLDataLocally(
 
   return {
     shipper,
-    booking,
-    destinoFinal: destino,
-    descripcionMercaderia,
-    pesoBrutoTotal: pesoBruto,
-    pesoTaraTotal: pesoTara,
-    blMaritimo,
-    buqueMaritimo: buque,
+    booking_number,
+    destino_final,
+    descripcion_mercaderia,
+    peso_bruto_total,
+    peso_tara_total,
+    bl_maritimo_nr,
+    buque_maritimo,
     contenedores,
   };
 }
