@@ -309,41 +309,12 @@ function parseBLDataLocally(
     return '';
   };
 
-  const findNextLineValue = (labelRegex: RegExp): string => {
-    const idx = normLines.findIndex((l) => labelRegex.test(l));
-    if (idx === -1) return '';
-    const sameLine = lines[idx]
-      .replace(labelRegex, '')
-      .replace(/^[:#|\-\s]+/, '')
-      .trim();
-    if (
-      sameLine &&
-      !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE)\b/i.test(
-        normalizeAccents(sameLine)
-      )
-    ) {
-      return sameLine;
-    }
-    for (let i = idx + 1; i < Math.min(lines.length, idx + 6); i++) {
-      const candidate = lines[i].trim();
-      const normCandidate = normalizeAccents(candidate);
-      if (
-        candidate &&
-        !/^(?:PUERTO|DESTINO|CARGADOR|CONSIGNATARIO|NOTIFICATARIO|CONDICION|FLETE|GASTOS|PESO|GROSS|TARE|MERCADERIA PELIGROSA|TIPO DE IMO|SHOWN CTN)\b/i.test(
-          normCandidate
-        )
-      ) {
-        return candidate;
-      }
-    }
-    return '';
-  };
-
   const filePrefixMatch = fileName.match(/^([A-Z0-9\-]{6,20})\b/i);
   const booking =
     findMatch([
       /(?:BOOKING(?:\s*NO\.?|\s*NR\.?|\s*NUMBER)?|BKG(?:\s*NO\.?)?|N[°º]?\s*BOOKING)\s*[:#|\-]?\s*([A-Z0-9\-]{5,25})/i,
-      /\b([0-9]{8,16})\b/,
+      /^([0-9]{8,16})$/m,
+      /\b([0-9]{9,16})\b/,
     ]) || (filePrefixMatch ? filePrefixMatch[1] : '');
 
   const blMaritimo =
@@ -355,35 +326,23 @@ function parseBLDataLocally(
     /(?:VESSEL|BUQUE(?:\s*MARITIMO)?|OCEAN\s*VESSEL|MOTHER\s*VESSEL)\s*[:#|\-]\s*([A-Z0-9 .\-]{3,40})/i,
   ]);
 
-  let destino = findMatch([
+  const destino = findMatch([
     /DESTINO\s*FINAL\s*[:#|\-]?\s*([A-Z0-9 ,.\-]{2,40}?)(?=\s+(?:CONSIGNATARIO|CARGADOR|SHIPPER|CONDICION|FLETE|PUERTO)\b|$)/i,
     /(?:FINAL\s*DESTINATION|PORT\s*OF\s*DELIVERY|POD|DESTINATION)\s*[:#|\-]\s*([A-Z0-9 ,.\-]{2,40})/i,
   ]);
-  if (!destino) {
-    destino = findNextLineValue(/\bDESTINO\s*FINAL\b/i);
-  }
 
   let pesoBruto = '';
+  const kgsLineMatch = normText.match(
+    /\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,3})?)\s*KGS?\b/i
+  );
   const grossMtMatch = normText.match(
     /(?:TOTAL\s*GROSS\s*WEIGHT|GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\s*[:#|\-]?\s*([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i
   );
-  if (grossMtMatch) {
+
+  if (kgsLineMatch) {
+    pesoBruto = `${kgsLineMatch[1]} KGS`;
+  } else if (grossMtMatch) {
     pesoBruto = formatWeightToKgs(grossMtMatch[1], grossMtMatch[2]);
-  }
-  if (!pesoBruto) {
-    const nextGross = findNextLineValue(
-      /\b(?:TOTAL\s*GROSS\s*WEIGHT|GROSS\s*WEIGHT|PESO\s*BRUTO(?:\s*TOTAL)?)\b/i
-    );
-    const parsedNext = nextGross.match(/([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i);
-    if (parsedNext) {
-      pesoBruto = formatWeightToKgs(parsedNext[1], parsedNext[2]);
-    }
-  }
-  if (!pesoBruto) {
-    const anyMt = normText.match(/\b([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,3})?)\s*(MT|KGS?)\b/i);
-    if (anyMt) {
-      pesoBruto = formatWeightToKgs(anyMt[1], anyMt[2]);
-    }
   }
 
   let pesoTara = '';
@@ -392,15 +351,6 @@ function parseBLDataLocally(
   );
   if (tareMatch) {
     pesoTara = formatWeightToKgs(tareMatch[1], tareMatch[2]);
-  }
-  if (!pesoTara) {
-    const nextTare = findNextLineValue(
-      /\b(?:TOTAL\s*TARE\s*WEIGHT|TARE\s*WEIGHT|PESO\s*TARA(?:\s*TOTAL)?|TARA)\b/i
-    );
-    const parsedTare = nextTare.match(/([0-9.,]+)\s*(MT|TONS?|KGS?|KG)?/i);
-    if (parsedTare) {
-      pesoTara = formatWeightToKgs(parsedTare[1], parsedTare[2]);
-    }
   }
 
   let shipper = '';
@@ -428,21 +378,22 @@ function parseBLDataLocally(
   const descLines = lines.filter((l, idx) => {
     const nl = normLines[idx];
     if (
-      /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO|^LUGAR DE RECEPCION|^PUERTO DE CARGA|^PUERTO DE DESCARGA|^DESTINO FINAL|^CONSIGNATARIO|^NOTIFICATARIO|^CONDICION|^FLETE|^GASTOS|^LUGAR DE EMISION/i.test(
+      /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO|^LUGAR DE RECEPCION|^PUERTO DE CARGA|^PUERTO DE DESCARGA|^DESTINO FINAL|^CONSIGNATARIO|^NOTIFICATARIO|^CONDICION|^FLETE|^GASTOS|^LUGAR DE EMISION|^CONFECCIONADO POR|^CARGADOR/i.test(
         nl
       )
     ) {
       return false;
     }
-    return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA|MT\b|KGS?\b)/i.test(
+    if (/^[0-9.,]+\s*KGS?$/i.test(nl) || /^(?:SI\s+NO|SI|NO)$/i.test(nl)) {
+      return false;
+    }
+    return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA)/i.test(
       nl
     );
   });
 
   const descripcionMercaderia =
-    descLines.length > 0
-      ? Array.from(new Set(descLines)).slice(0, 16).join('\n')
-      : '';
+    descLines.length > 0 ? Array.from(new Set(descLines)).join('\n') : '';
 
   const globalLineSeal = extractLineSeal(normText);
 
@@ -476,7 +427,7 @@ function parseBLDataLocally(
       tipo: is20 ? "20' SD" : "40' HC",
       precinto,
       bultos: bultosMatch ? bultosMatch[1].toUpperCase().trim() : '',
-      pesoBruto: pesoBruto,
+      pesoBruto,
       m3: is20 ? '33.1' : '76.2',
       m3Auto: true,
     });
@@ -660,8 +611,6 @@ export default function App() {
           .replace(/[ \t]{2,}/g, '\n')
           .trim();
       }
-
-      console.log('[BL-FLUVIAL] Extracted text:', extractedText);
 
       const localParsed = parseBLDataLocally(extractedText || '', file.name);
       const normalized = normalizeExtractedBLData(localParsed);
