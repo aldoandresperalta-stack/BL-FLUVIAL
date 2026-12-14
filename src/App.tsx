@@ -71,6 +71,33 @@ function normalizeAccents(str: string): string {
   return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
+function normalizeBigBagsToBags(value: string): string {
+  return value
+    .replace(/\bBIG\s+BAGS\b/gi, 'BAGS')
+    .replace(/\bBIG\s+BAG\b/gi, 'BAG');
+}
+
+function cleanMercaderiaText(rawText: string): string {
+  const withoutBigBags = normalizeBigBagsToBags(rawText);
+  const lines = withoutBigBags.replace(/\r\n/g, '\n').split('\n');
+  const filtered = lines
+    .map((line) =>
+      line
+        .replace(/FAVOR\s+INCLUIR\s+NCM[\s\-/]*HS\s+CODE\s+DE\s+LA\s+MERCADER[IÍ]A\.?/gi, '')
+        .replace(/FAVOR\s+INCLUIR\s+CANTIDAD\s+DE\s+PIEZAS\)?/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim()
+    )
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^FAVOR\s+INCLUIR\s+(?:NCM[\s\-/]*HS\s+CODE|CANTIDAD\s+DE\s+PIEZAS)/i.test(
+          normalizeAccents(line)
+        )
+    );
+  return filtered.join('\n').trim();
+}
+
 function isLikelyContainerCode(code: string, contextWindow: string): boolean {
   const upper = code.toUpperCase();
   if (/^DNIT/i.test(upper)) return false;
@@ -379,7 +406,7 @@ function parseBLDataLocally(
   const descLines = lines.filter((l, idx) => {
     const nl = normLines[idx];
     if (
-      /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO|^LUGAR DE RECEPCION|^PUERTO DE CARGA|^PUERTO DE DESCARGA|^DESTINO FINAL|^CONSIGNATARIO|^NOTIFICATARIO|^CONDICION|^FLETE|^GASTOS|^LUGAR DE EMISION|^CONFECCIONADO POR|^CARGADOR/i.test(
+      /^CONTENEDORES-PRECINTO|^CANTIDAD Y TIPO|^MARCA Y\/O DESCRIPCION|^PESO BRUTO POR CONTENEDOR|^MERCADERIA PELIGROSA|^TIPO DE IMO|^SHOWN CTN|^DECLARO BAJO JURAMENTO|^LUGAR DE RECEPCION|^PUERTO DE CARGA|^PUERTO DE DESCARGA|^DESTINO FINAL|^CONSIGNATARIO|^NOTIFICATARIO|^CONDICION|^FLETE|^GASTOS|^LUGAR DE EMISION|^CONFECCIONADO POR|^CARGADOR|^FAVOR INCLUIR NCM[\s\-/]*HS CODE/i.test(
         nl
       )
     ) {
@@ -388,13 +415,15 @@ function parseBLDataLocally(
     if (/^[0-9.,]+\s*KGS?$/i.test(nl) || /^(?:SI\s+NO|SI|NO)$/i.test(nl)) {
       return false;
     }
-    return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|COMMODITY|MERCADERIA)/i.test(
+    return /(?:RECYCLING|MATERIAL|COPPER|ALLOY|GROSS\s*WEIGHT|NET\s*WEIGHT|HS\s*CODE|NCM|TOTAL\s*NUMBER|TOTAL\s*PACKAGES|TOTAL\s*GROSS|TOTAL\s*NET|FREIGHT|FREE\s*DETENTION|DEMURRAGE|BIG\s*BAGS|BAGS|COMMODITY|MERCADERIA)/i.test(
       nl
     );
   });
 
   const descripcion_mercaderia =
-    descLines.length > 0 ? Array.from(new Set(descLines)).join('\n') : '';
+    descLines.length > 0
+      ? cleanMercaderiaText(Array.from(new Set(descLines)).join('\n'))
+      : '';
 
   const globalLineSeal = extractLineSeal(normText);
 
@@ -421,13 +450,14 @@ function parseBLDataLocally(
     const bultosMatch = contextWindow.match(
       /(\d+\s*(?:BIG\s*BAGS?|BAGS?|CAJAS?|BULTOS?|PACKAGES?|PKGS?))/i
     );
+    const rawBultos = bultosMatch ? bultosMatch[1].toUpperCase().trim() : '';
 
     contenedores.push({
       id: createContainerId(),
       numero: code,
       tipo: is20 ? "20' SD" : "40' HC",
       precinto,
-      bultos: bultosMatch ? bultosMatch[1].toUpperCase().trim() : '',
+      bultos: normalizeBigBagsToBags(rawBultos),
       peso_bruto: peso_bruto_total,
       m3: is20 ? '33.1' : '76.2',
       m3Auto: true,
@@ -444,6 +474,18 @@ function parseBLDataLocally(
     bl_maritimo_nr,
     buque_maritimo,
     contenedores,
+  };
+}
+
+function sanitizeBLDataOutput(data: BLInstructionData): BLInstructionData {
+  return {
+    ...data,
+    descripcion_mercaderia: cleanMercaderiaText(data.descripcion_mercaderia),
+    cntr_resumen: normalizeBigBagsToBags(data.cntr_resumen),
+    contenedores: data.contenedores.map((c) => ({
+      ...c,
+      bultos: normalizeBigBagsToBags(c.bultos),
+    })),
   };
 }
 
@@ -614,7 +656,9 @@ export default function App() {
       }
 
       const localParsed = parseBLDataLocally(extractedText || '', file.name);
-      const normalized = normalizeExtractedBLData(localParsed);
+      const normalized = sanitizeBLDataOutput(
+        normalizeExtractedBLData(localParsed)
+      );
       setBlData(normalized);
       setUploadedFileName(file.name);
 
@@ -696,7 +740,7 @@ export default function App() {
 
   const handleUpdateFields = () => {
     setWordError(null);
-    setBlData((prev) => normalizeExtractedBLData(prev));
+    setBlData((prev) => sanitizeBLDataOutput(normalizeExtractedBLData(prev)));
     setFieldsUpdated(true);
   };
 
@@ -704,7 +748,7 @@ export default function App() {
     setWordError(null);
     setIsGeneratingWord(true);
     try {
-      const normalized = normalizeExtractedBLData(blData);
+      const normalized = sanitizeBLDataOutput(normalizeExtractedBLData(blData));
       setBlData(normalized);
       await generateAndDownloadBLWord(normalized, customTemplateBuffer);
     } catch (err: unknown) {
